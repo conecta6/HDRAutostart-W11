@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 #include <commdlg.h>
 // DDC/CI — declared manually to avoid WIN32_LEAN_AND_MEAN conflicts
 #define PHYSICAL_MONITOR_DESCRIPTION_SIZE 128
@@ -87,6 +88,13 @@ struct Lang {
     const char *profByName;                  // profile dialog: match by executable name only
     const char *profPrimary;                 // profile dialog: primary display switch
     const char *profOthersOff;               // profile dialog: turn the other displays off
+    const char *menuUniform;                 // ASUS Uniform Brightness (menu item; dialog adds a colon)
+    const char *profElmb;                    // profile dialog: ASUS ELMB (SDR, 140 Hz)
+    const char *menuReadModes;               // desktop menu: read every picture mode's own values
+    const char *msgModesRead;                // balloon after it, printf(count read, count total)
+    const char *msgModesReadFail;            // balloon: could not read them (HDR on / no ASUS)
+    const char *menuSaveMode;                // desktop menu: store the current mode's values only
+    const char *msgModeSaved;                // balloon, printf(mode name)
 };
 
 static const Lang kES = {
@@ -110,7 +118,14 @@ static const Lang kES = {
     "Modo de imagen", "Contraste", "Saturaci\xf3n", "Gamma", "Temperatura de color",
     "Solo por nombre del ejecutable (cualquier carpeta)",
     "Usar el monitor HDR como principal mientras est\xe9 abierto",
-    "Apagar las dem\xe1s pantallas mientras est\xe9 abierto"
+    "Apagar las dem\xe1s pantallas mientras est\xe9 abierto",
+    "Brillo uniforme",
+    "ELMB (pone el monitor a 140 Hz; sin brillo uniforme)",
+    "Leer los valores propios de cada modo de imagen",
+    "Le\xed" "dos los valores de %d de %d modos de imagen.",
+    "No se pudieron leer los modos de imagen (\xbfHDR activo o el ASUS desconectado?).",
+    "Guardar los valores del modo actual como propios",
+    "Guardados los valores propios del modo %s."
 };
 static const Lang kEN = {
     "Run at startup", "Exit",
@@ -133,7 +148,14 @@ static const Lang kEN = {
     "Picture mode", "Contrast", "Saturation", "Gamma", "Color temperature",
     "By executable name only (any folder)",
     "Make the HDR monitor the primary display while it runs",
-    "Turn off the other displays while it runs"
+    "Turn off the other displays while it runs",
+    "Uniform brightness",
+    "ELMB (sets the monitor to 140 Hz; no uniform brightness)",
+    "Read each picture mode's own values",
+    "Read the values of %d of %d picture modes.",
+    "Could not read the picture modes (HDR on or the ASUS disconnected?).",
+    "Save the current mode's values as its own",
+    "Stored the own values of the %s mode."
 };
 static const Lang* L = &kEN;
 
@@ -167,6 +189,11 @@ static const NamedValue kAsusGammas[] = {
     { 18, "1.8", "1.8" }, { 20, "2.0", "2.0" }, { 22, "2.2", "2.2" },
     { 24, "2.4", "2.4" }, { 26, "2.6", "2.6" }
 };
+// Uniform Brightness on/off: bit 0x40 of the ASUS switch register VCP 0xFD (found 2026-11-19
+// by diffing VCP dumps with the OSD switch off / on / off; writing the bit toggles it)
+static const NamedValue kAsusUniform[] = {
+    { 0, "Desactivado", "Off" }, { 1, "Activado", "On" }
+};
 
 // Position of 'value' in a table, -1 if it is not there
 static int NamedIndex(const NamedValue* t, size_t n, int value)
@@ -197,19 +224,24 @@ struct GameProfile {
     bool hdr          = true;  // true = enable HDR while running, false = SDR game
     int  localDimming = 1;     // 0 = leave alone, 1=Auto 2=Low 3=Std 4=High
     int  sharpness    = 6;     // -1 = leave alone, 0-10 (VCP 0x87)
-    int  brightness   = 100;   // 0-100 (VCP 0x10); only sent to SDR games (-1 only while loading)
+    int  brightness   = 100;   // -1 = leave alone, 0-100 (VCP 0x10); only sent to SDR games
     // ASUS only, SDR only (never sent while HDR is on). -1 = leave alone
     int  pictureMode  = -1;    // VCP 0xDC value (kAsusPicModes)
     int  contrast     = -1;    // 0-100 (VCP 0x12)
     int  saturation   = -1;    // 0-100 (VCP 0x8A)
     int  gamma        = -1;    // gamma x 10: 18, 20, 22, 24, 26 (VCP 0x72)
     int  colorTemp    = -1;    // VCP 0x14 value (kAsusColorTemps)
+    // ASUS only, sent in HDR and SDR. -1 = leave alone, 0 = off, 1 = on (bit 0x40 of VCP 0xFD)
+    int  uniformBright = -1;
     // While the game runs the supported monitor is the Windows primary display (for games with
     // no monitor selector); the previous display configuration is restored when it closes
     bool primary      = false;
     // While the game runs every other display (e.g. the laptop panel) is turned off, as with
     // Win+P "second screen only"; implies the supported monitor is the primary one
     bool othersOff    = false;
+    // ASUS only, SDR only: ELMB (VCP 0xEE) on while the game runs. ELMB only works at 140 Hz,
+    // so the ASUS is switched to 140 Hz meanwhile; it excludes uniform brightness (sent off)
+    bool elmb         = false;
 };
 
 // General settings = the desktop: what the monitor goes back to when no game (and no
@@ -217,18 +249,25 @@ struct GameProfile {
 struct Config {
     int    ktcDimmingDesktop    = 1;   // 0 = leave alone, 1=Auto 2=Low 3=Std 4=High (VCP 0xF4)
     int    ktcSharpnessDesktop  = 6;   // -1=off, 0-10 (VCP 0x87; the ASUS gets it x 10)
-    int    ktcBrightnessDesktop = 22;  // 0-100 (VCP 0x10) — also used by the ASUS
+    int    ktcBrightnessDesktop = 22;  // -1 = leave alone (the picture mode's own), 0-100 (VCP 0x10) — also used by the ASUS
     // Desktop values of the ASUS-only settings (same meaning as in GameProfile, -1 = leave alone)
     int    pictureModeDesktop   = -1;
     int    contrastDesktop      = -1;
     int    saturationDesktop    = -1;
     int    gammaDesktop         = -1;
     int    colorTempDesktop     = -1;
+    int    uniformBrightDesktop = -1;
     int    videoDimming         = 1;   // same scale as ktcDimmingDesktop — HDR video in a browser
     int    videoSharpness       = 6;   // -1=off, 0-10 — HDR video in a browser
     time_t lastUpdateAttempt  = 0;  // unix timestamp of last auto-update trigger (anti-loop)
     bool   browserHdrEnabled  = false;
     std::vector<GameProfile> profiles;
+    // ASUS: each picture mode's own values (what the mode had before the app wrote anything
+    // into it), keyed by the VCP 0xDC value. The monitor keeps one set of values per mode and
+    // every write lands in the active mode, so desktop values written while in a mode would
+    // otherwise leak into a game that picks the same mode. -1 = unknown (not sent).
+    struct ModeValues { int brightness, contrast, saturation, gamma, colorTemp, sharpness; };
+    std::map<int, ModeValues> modeValues;
 };
 
 static CRITICAL_SECTION g_cfgLock;
@@ -314,17 +353,25 @@ static void SaveConfig()
     fprintf(f, "saturation_desktop=%d\n",      g_cfg.saturationDesktop);
     fprintf(f, "gamma_desktop=%d\n",           g_cfg.gammaDesktop);
     fprintf(f, "color_temp_desktop=%d\n",      g_cfg.colorTempDesktop);
+    fprintf(f, "uniform_brightness_desktop=%d\n", g_cfg.uniformBrightDesktop);
     fprintf(f, "video_dimming=%d\n",           g_cfg.videoDimming);
     fprintf(f, "video_sharpness=%d\n",         g_cfg.videoSharpness);
     fprintf(f, "browser_hdr=%d\n",          g_cfg.browserHdrEnabled ? 1 : 0);
     if (g_cfg.lastUpdateAttempt)
         fprintf(f, "last_update_attempt=%lld\n", (long long)g_cfg.lastUpdateAttempt);
-    // exe|dimming|sharpness|hdr|brightness|picture mode|contrast|saturation|gamma|color temp|primary|others off
+    // mode|brightness|contrast|saturation|gamma|color temp|sharpness (gamma x 10, sharpness 0-10)
+    if (!g_cfg.modeValues.empty()) {
+        fprintf(f, "[picture_modes]\n");
+        for (auto& kv : g_cfg.modeValues)
+            fprintf(f, "%d|%d|%d|%d|%d|%d|%d\n", kv.first, kv.second.brightness, kv.second.contrast,
+                    kv.second.saturation, kv.second.gamma, kv.second.colorTemp, kv.second.sharpness);
+    }
+    // exe|dimming|sharpness|hdr|brightness|picture mode|contrast|saturation|gamma|color temp|primary|others off|uniform|elmb
     fprintf(f, "[profiles]\n");
     for (auto& p : g_cfg.profiles)
-        fprintf(f, "%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d\n", p.exe.c_str(), p.localDimming, p.sharpness,
+        fprintf(f, "%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d\n", p.exe.c_str(), p.localDimming, p.sharpness,
                 p.hdr ? 1 : 0, p.brightness, p.pictureMode, p.contrast, p.saturation, p.gamma, p.colorTemp,
-                p.primary ? 1 : 0, p.othersOff ? 1 : 0);
+                p.primary ? 1 : 0, p.othersOff ? 1 : 0, p.uniformBright, p.elmb ? 1 : 0);
     bool ok = !ferror(f);
     if (fclose(f) != 0) ok = false;
     // An old .ini that could not be backed up when it was loaded: try the copy again before
@@ -501,7 +548,8 @@ static void LoadConfig()
         return;
     }
 
-    enum Section { SEC_NONE, SEC_SETTINGS, SEC_FOLDERS, SEC_WHITELIST, SEC_BLACKLIST, SEC_EXCLUDE, SEC_PROFILES };
+    enum Section { SEC_NONE, SEC_SETTINGS, SEC_FOLDERS, SEC_WHITELIST, SEC_BLACKLIST, SEC_EXCLUDE, SEC_PROFILES,
+                   SEC_MODES };
     Section sec = SEC_NONE;
     bool sawDimDesktop = false, sawDesktopSharpness = false, sawBrightnessDesktop = false;
     bool sawVideoDim = false, sawVideoSharp = false;
@@ -526,7 +574,35 @@ static void LoadConfig()
         if (!strcmp(line, "[blacklist]")) { sec = SEC_BLACKLIST; sawOldHeader = true; continue; }
         if (!strcmp(line, "[exclude]"))   { sec = SEC_EXCLUDE;   sawOldHeader = true; continue; }
         if (!strcmp(line, "[profiles]"))  { sec = SEC_PROFILES;  continue; }
+        if (!strcmp(line, "[picture_modes]")) { sec = SEC_MODES; continue; }
         switch (sec) {
+        case SEC_MODES: {
+            // mode|brightness|contrast|saturation|gamma|color temp|sharpness; a bad value is -1
+            int mode = 0;
+            if (!ParseTableValue(line, kAsusPicModes, COUNT_OF(kAsusPicModes), mode) || mode < 0) {
+                Log("Config: picture mode line ignored: %s", line);
+                break;
+            }
+            Config::ModeValues mv = { -1, -1, -1, -1, -1, -1 };
+            int* const fields[] = { &mv.brightness, &mv.contrast, &mv.saturation, &mv.gamma, &mv.colorTemp, &mv.sharpness };
+            const char* q = line;
+            for (int k = 0; k < 6; k++) {
+                q = strchr(q, '|');
+                if (!q) break;
+                q++;
+                int v = -1;
+                bool ok;
+                switch (k) {
+                case 3:  ok = ParseTableValue(q, kAsusGammas, COUNT_OF(kAsusGammas), v); break;
+                case 4:  ok = ParseTableValue(q, kAsusColorTemps, COUNT_OF(kAsusColorTemps), v); break;
+                case 5:  ok = ParseIntRange(q, -1, 10, v); break;
+                default: ok = ParseIntRange(q, -1, 100, v); break;
+                }
+                if (ok) *fields[k] = v;
+            }
+            g_cfg.modeValues[mode] = mv;
+            break;
+        }
         case SEC_SETTINGS: {
             const char* v;
             int i = 0;
@@ -536,7 +612,7 @@ static void LoadConfig()
             } else if ((v = IniValue(line, "ktc_sharpness_desktop"))) {
                 if (ParseSharpnessValue(v, i)) { g_cfg.ktcSharpnessDesktop = i; sawDesktopSharpness = true; }
             } else if ((v = IniValue(line, "ktc_brightness_desktop"))) {
-                if (ParseIntRange(v, 0, 100, i)) { g_cfg.ktcBrightnessDesktop = i; sawBrightnessDesktop = true; }
+                if (ParseIntRange(v, -1, 100, i)) { g_cfg.ktcBrightnessDesktop = i; sawBrightnessDesktop = true; }
             } else if ((v = IniValue(line, "picture_mode_desktop"))) {
                 if (ParseTableValue(v, kAsusPicModes, COUNT_OF(kAsusPicModes), i)) g_cfg.pictureModeDesktop = i;
             } else if ((v = IniValue(line, "contrast_desktop"))) {
@@ -547,6 +623,8 @@ static void LoadConfig()
                 if (ParseTableValue(v, kAsusGammas, COUNT_OF(kAsusGammas), i)) g_cfg.gammaDesktop = i;
             } else if ((v = IniValue(line, "color_temp_desktop"))) {
                 if (ParseTableValue(v, kAsusColorTemps, COUNT_OF(kAsusColorTemps), i)) g_cfg.colorTempDesktop = i;
+            } else if ((v = IniValue(line, "uniform_brightness_desktop"))) {
+                if (ParseTableValue(v, kAsusUniform, COUNT_OF(kAsusUniform), i)) g_cfg.uniformBrightDesktop = i;
             } else if ((v = IniValue(line, "video_dimming"))) {
                 if (ParseIntRange(v, 0, 4, i)) { g_cfg.videoDimming = i; sawVideoDim = true; }
             } else if ((v = IniValue(line, "video_sharpness"))) {
@@ -588,7 +666,7 @@ static void LoadConfig()
             char* p2 = p1 ? strchr(p1 + 1, '|') : nullptr;
             if (!p2) { Log("Config: profile line ignored (not exe|dimming|sharpness...): %s", line); break; }
             GameProfile gp;
-            gp.brightness = -1;  // "missing" until a valid fifth field says otherwise
+            gp.brightness = -2;  // "missing" until a valid fifth field says otherwise (-1 = don't change)
             // Lowercase: MonitorThread compares against the lowercased process path
             gp.exe = ToLower(std::string(line, p1 - line));
             int sharp = 0, hdrVal = 1;
@@ -603,10 +681,10 @@ static void LoadConfig()
             }
             gp.sharpness = sharp;
             if (p3) gp.hdr = hdrVal != 0;
-            // Brightness: an invalid or missing value stays -1 and gets its default below
+            // Brightness: an invalid or missing value stays -2 and gets its default below
             if (p4) {
                 int b = 0;
-                if (ParseIntRange(p4 + 1, 0, 100, b)) gp.brightness = b;
+                if (ParseIntRange(p4 + 1, -1, 100, b)) gp.brightness = b;
             }
             // ASUS fields: an invalid value is logged and left at -1 (the line is kept)
             {
@@ -636,6 +714,14 @@ static void LoadConfig()
                     char* q12 = q11 ? strchr(q11 + 1, '|') : nullptr;
                     pv = 0;
                     if (q12 && ParseIntRange(q12 + 1, 0, 1, pv)) gp.othersOff = pv != 0;
+                    // Field 13: uniform brightness (-1/0/1); missing or invalid = leave alone
+                    char* q13 = q12 ? strchr(q12 + 1, '|') : nullptr;
+                    if (q13 && !ParseTableValue(q13 + 1, kAsusUniform, COUNT_OF(kAsusUniform), gp.uniformBright))
+                        Log("Config: profile %s: field 13 invalid, left as \"don't change\"", gp.exe.c_str());
+                    // Field 14: ELMB (0/1); missing or invalid = off
+                    char* q14 = q13 ? strchr(q13 + 1, '|') : nullptr;
+                    pv = 0;
+                    if (q14 && ParseIntRange(q14 + 1, 0, 1, pv)) gp.elmb = pv != 0;
                 }
             }
             // Ignore a second profile for the same entry (first one wins)
@@ -764,7 +850,7 @@ static void LoadConfig()
             gp.sharpness = gp.hdr ? oldSharpHdr : oldSharpSdr;  // may stay -1: "don't change"
             filled = true;
         }
-        if (gp.brightness < 0) {
+        if (gp.brightness < -1) {  // missing or invalid (-1 is "don't change")
             gp.brightness = sawOldKey ? oldBrightSdr : 100;
             filled = true;
         }
@@ -898,6 +984,56 @@ static BOOL CALLBACK FindMonitorByGdiNameProc(HMONITOR hmon, HDC, LPRECT, LPARAM
 
 static bool IsSupportedMonitor(HMONITOR hmon);  // defined below (shared cached verdict)
 
+// HMONITOR of the display behind this path's source (null if none)
+static HMONITOR HMonitorOfPath(const DISPLAYCONFIG_PATH_INFO& pi)
+{
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME sn = {};
+    sn.header.type      = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    sn.header.size      = sizeof(sn);
+    sn.header.adapterId = pi.sourceInfo.adapterId;
+    sn.header.id        = pi.sourceInfo.id;
+    if (DisplayConfigGetDeviceInfo(&sn.header) != ERROR_SUCCESS) return nullptr;
+    FindMonitorCtx ctx = { sn.viewGdiDeviceName, nullptr };
+    EnumDisplayMonitors(nullptr, nullptr, FindMonitorByGdiNameProc, (LPARAM)&ctx);
+    return ctx.hmon;
+}
+
+// Power state of the monitor behind a display path, asked over DDC/CI. A monitor switched off
+// with its button (or asleep) often stays active in the Windows display configuration (HDMI,
+// or DP when the monitor keeps the link up), so the path alone does not tell.
+// 1 = on: VCP 0xD6 (power mode) answers 1, or the monitor has no 0xD6 but answers brightness
+// (0x10). 0 = off: 0xD6 answers 2-5 (standby/suspend/off), or no DDC/CI answer at all (an off
+// monitor does not answer; a few tries because a single read can fail). -1 = unknown.
+static int MonitorPowerOfPath(const DISPLAYCONFIG_PATH_INFO& pi)
+{
+    HMONITOR hmon = HMonitorOfPath(pi);
+    if (!hmon) return -1;
+    DWORD count = 0;
+    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &count) || count == 0) return -1;
+    std::vector<PHYSICAL_MONITOR> mons(count);
+    if (!GetPhysicalMonitorsFromHMONITOR(hmon, count, mons.data())) return -1;
+    int state = 0;
+    for (DWORD i = 0; i < count && state != 1; i++) {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            DWORD cur = 0, max = 0;
+            if (GetVCPFeatureAndVCPFeatureReply(mons[i].hPhysicalMonitor, 0xD6, nullptr, &cur, &max)) {
+                Log("Monitor power: VCP 0xD6 = %lu (%s)", cur, cur == 1 ? "on" : "standby/off");
+                if (cur == 1) state = 1;
+                break;
+            }
+            if (GetVCPFeatureAndVCPFeatureReply(mons[i].hPhysicalMonitor, 0x10, nullptr, &cur, &max)) {
+                Log("Monitor power: no VCP 0xD6, but it answers DDC/CI — on");
+                state = 1;
+                break;
+            }
+            if (attempt == 2) Log("Monitor power: no DDC/CI answer — taken as off");
+            else Sleep(150);
+        }
+    }
+    DestroyPhysicalMonitors(count, mons.data());
+    return state;
+}
+
 // True if the target of this display path is a supported monitor: PnP ID "KTC" or "SKG"
 // (the KTC M27P6 reports "SKG") or "AUSAA02" (ASUS ROG Strix XG27AQWMG) in the target device
 // path, or, failing that, the cached verdict of IsSupportedMonitor (vendor ID / DDC/CI probe).
@@ -918,18 +1054,8 @@ static bool IsSupportedDisplayPath(const DISPLAYCONFIG_PATH_INFO& pi)
     }
 
     // Fallback: DDC/CI probe on the monitor attached to this path's source.
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME sn = {};
-    sn.header.type      = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-    sn.header.size      = sizeof(sn);
-    sn.header.adapterId = pi.sourceInfo.adapterId;
-    sn.header.id        = pi.sourceInfo.id;
-    if (DisplayConfigGetDeviceInfo(&sn.header) != ERROR_SUCCESS) return false;
-
-    FindMonitorCtx ctx = { sn.viewGdiDeviceName, nullptr };
-    EnumDisplayMonitors(nullptr, nullptr, FindMonitorByGdiNameProc, (LPARAM)&ctx);
-    if (!ctx.hmon) return false;
-
-    return IsSupportedMonitor(ctx.hmon);
+    HMONITOR hmon = HMonitorOfPath(pi);
+    return hmon && IsSupportedMonitor(hmon);
 }
 
 // Turns HDR on/off on supported displays only (KTC / ASUS); other monitors are never touched.
@@ -1019,6 +1145,10 @@ static bool SetHDRRetry(bool on, bool* noDisplay = nullptr)
 static std::vector<DISPLAYCONFIG_PATH_INFO> g_savedPaths;
 static std::vector<DISPLAYCONFIG_MODE_INFO> g_savedModes;
 static bool                                 g_primarySwitched = false;
+// The configuration above was saved and must be given back: by the primary display switch
+// and/or by the ELMB refresh rate switch (whichever came first saved it)
+static bool                                 g_displaySaved    = false;
+static bool                                 g_refreshSwitched = false;  // ASUS at 140 Hz for ELMB
 
 static std::string PrimaryFlagPath() { return ConfigDir() + "primary_switched.flag"; }
 
@@ -1076,6 +1206,32 @@ static void RestoreMMTaskbar()
 
 static bool g_othersOff = false;  // the switch also turned off every other display
 
+// Index in 'p' of the supported monitor the switch moves to (0,0): the first active supported
+// path with a source mode. -1 if there is none.
+static int FindSupportedPath(const std::vector<DISPLAYCONFIG_PATH_INFO>& p,
+                             const std::vector<DISPLAYCONFIG_MODE_INFO>& m)
+{
+    for (size_t i = 0; i < p.size(); i++) {
+        const DISPLAYCONFIG_PATH_INFO& pi = p[i];
+        if (!(pi.flags & DISPLAYCONFIG_PATH_ACTIVE) || !IsSupportedDisplayPath(pi)) continue;
+        UINT32 idx = pi.sourceInfo.modeInfoIdx;
+        if (idx >= m.size() || m[idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+        return (int)i;
+    }
+    return -1;
+}
+
+// True when the supported monitor the switch would use is switched off (MonitorPowerOfPath):
+// Windows can keep it active, and making it primary would open the game where nothing is seen
+static bool SupportedMonitorIsOff()
+{
+    std::vector<DISPLAYCONFIG_PATH_INFO> p;
+    std::vector<DISPLAYCONFIG_MODE_INFO> m;
+    if (!QPaths(p, m)) return false;
+    int i = FindSupportedPath(p, m);
+    return i >= 0 && MonitorPowerOfPath(p[i]) == 0;  // none active: ApplyDisplayOverride logs it
+}
+
 // Configuration derived from the current one: the supported monitor at (0,0) (the primary
 // display is the one at the origin; relative positions stay the same) and, with othersOff,
 // only the supported monitor's paths (paths left out are turned off by Windows). 'origin' gets
@@ -1085,16 +1241,9 @@ static bool BuildDisplayOverride(const std::vector<DISPLAYCONFIG_PATH_INFO>& p,
                                  std::vector<DISPLAYCONFIG_PATH_INFO>& np,
                                  std::vector<DISPLAYCONFIG_MODE_INFO>& nm, POINTL& origin)
 {
-    bool found = false;
-    for (auto& pi : p) {
-        if (!(pi.flags & DISPLAYCONFIG_PATH_ACTIVE) || !IsSupportedDisplayPath(pi)) continue;
-        UINT32 idx = pi.sourceInfo.modeInfoIdx;
-        if (idx >= m.size() || m[idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
-        origin = m[idx].sourceMode.position;
-        found = true;
-        break;
-    }
-    if (!found) return false;
+    int si = FindSupportedPath(p, m);
+    if (si < 0) return false;
+    origin = m[p[si].sourceInfo.modeInfoIdx].sourceMode.position;
     if (!othersOff) {
         np = p;
         nm = m;
@@ -1149,7 +1298,10 @@ static bool ApplyDisplayOverride(bool othersOff)
         if (!g_primarySwitched) Log("Primary display: the supported monitor is already the primary one");
         return false;
     }
-    const bool first = !g_primarySwitched;
+    // The ELMB refresh switch may have saved the configuration already (with the original
+    // refresh rate): only the first of the two saves it
+    const bool first        = !g_displaySaved;
+    const bool firstPrimary = !g_primarySwitched;
     if (first) {
         g_savedPaths = p;
         g_savedModes = m;
@@ -1164,6 +1316,7 @@ static bool ApplyDisplayOverride(bool othersOff)
         return false;
     }
     g_primarySwitched = true;
+    g_displaySaved    = true;
     if (othersOff) {
         g_othersOff = true;
         Log("Primary display: only the supported monitor left on (other displays turned off)");
@@ -1172,7 +1325,7 @@ static bool ApplyDisplayOverride(bool othersOff)
     }
     // Keep a taskbar on the old primary too (only when it stays on), if the user has it on one
     // display only
-    if (first && !othersOff) {
+    if (firstPrimary && !othersOff) {
         DWORD mm = 0;
         bool had = ReadMMTaskbar(mm);
         if (!had || mm == 0) {
@@ -1253,7 +1406,7 @@ static bool DisplayLayoutMatchesSaved()
 // Gives back the configuration saved by ApplyDisplayOverride (displays turned off come back on)
 static void RestorePrimaryDisplay()
 {
-    if (!g_primarySwitched) return;
+    if (!g_displaySaved) return;
     LONG r = SetDisplayConfig((UINT32)g_savedPaths.size(), g_savedPaths.data(),
                               (UINT32)g_savedModes.size(), g_savedModes.data(),
                               SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
@@ -1271,6 +1424,8 @@ static void RestorePrimaryDisplay()
     DeleteFileA(PrimaryFlagPath().c_str());
     g_primarySwitched = false;
     g_othersOff       = false;
+    g_displaySaved    = false;
+    g_refreshSwitched = false;
 }
 
 // Freezes / thaws every thread of a process (ntdll's NtSuspendProcess / NtResumeProcess,
@@ -1682,12 +1837,13 @@ static int ConnectedMonitorKinds()
 // Monitor settings the app sends. Each maps to a VCP code per monitor kind (MapFeature).
 enum MonFeature {
     FEAT_DIMMING, FEAT_SHARPNESS, FEAT_BRIGHTNESS,
-    FEAT_PICMODE, FEAT_CONTRAST, FEAT_SATURATION, FEAT_GAMMA, FEAT_COLORTEMP
+    FEAT_PICMODE, FEAT_CONTRAST, FEAT_SATURATION, FEAT_GAMMA, FEAT_COLORTEMP, FEAT_UNIFORM, FEAT_ELMB
 };
 static const char* const kFeatureNames[] = {
     "LocalDimming", "Sharpness", "Brightness",
-    "PictureMode", "Contrast", "Saturation", "Gamma", "ColorTemp"
+    "PictureMode", "Contrast", "Saturation", "Gamma", "ColorTemp", "UniformBrightness", "ELMB"
 };
+static const DWORD kAsusUniformBit = 0x40;  // bit of VCP 0xFD
 
 // VCP code and raw value of a setting on a monitor kind. False when that monitor has no
 // such setting (nothing is sent to it).
@@ -1711,6 +1867,12 @@ static bool MapFeature(MonKind kind, MonFeature f, int value, BYTE& vcp, DWORD& 
     case FEAT_SATURATION: vcp = 0x8A; raw = (DWORD)value; return true;
     case FEAT_GAMMA:      vcp = 0x72; raw = (DWORD)(value * 10 - 100) << 8; return true;  // 22 -> 0x7800
     case FEAT_COLORTEMP:  vcp = 0x14; raw = (DWORD)value; return true;
+    // One bit of a register shared with other switches: raw is only that bit, the
+    // writer reads the register and changes just it (SetMonVCPProc)
+    case FEAT_UNIFORM:    vcp = 0xFD; raw = value ? kAsusUniformBit : 0; return true;
+    // ELMB on/off (found 2026-11-19 by diffing VCP dumps with the OSD switch; max 0 = not
+    // available, e.g. with uniform brightness on, which also turns it off)
+    case FEAT_ELMB:       vcp = 0xEE; raw = value ? 1 : 0; return true;
     default:              return false;
     }
 }
@@ -1737,17 +1899,78 @@ static BOOL CALLBACK SetMonVCPProc(HMONITOR hmon, HDC, LPRECT, LPARAM lParam)
             char desc[256] = {};
             WideCharToMultiByte(CP_UTF8, 0, mons[i].szPhysicalMonitorDescription, -1,
                                 desc, sizeof(desc) - 1, nullptr, nullptr);
-            BOOL ok = SetVCPFeature(mons[i].hPhysicalMonitor, vcp, val);
-            ctx->sent = true;
-            // The monitor silently drops a command sent right after another one (seen on the
-            // KTC M27P6: dimming + brightness back-to-back left brightness unchanged).
-            // DDC/CI asks for ~50 ms after a write; 120 ms was reliable in testing.
-            Sleep(120);
+            DWORD sendVal = val;
+            if (ctx->feature == FEAT_UNIFORM) {
+                // Read-modify-write: VCP 0xFD holds other ASUS switches too. Without a
+                // reading nothing is written (a guessed value could flip the others).
+                DWORD t = 0, reg = 0, mx = 0;
+                BOOL rd = FALSE;
+                for (int k = 0; k < 3 && !rd; k++) {
+                    if (k) Sleep(100);
+                    rd = GetVCPFeatureAndVCPFeatureReply(mons[i].hPhysicalMonitor, vcp, &t, &reg, &mx);
+                }
+                if (!rd) {
+                    Log("  DDC [%s] %s %d: VCP 0x%02X could not be read, not sent",
+                        desc, kFeatureNames[ctx->feature], ctx->value, (unsigned)vcp);
+                    continue;
+                }
+                DWORD want = (reg & ~kAsusUniformBit) | val;
+                if (want == reg) {
+                    Log("  DDC [%s] %s %d: already set (VCP 0x%02X=%lu)",
+                        desc, kFeatureNames[ctx->feature], ctx->value, (unsigned)vcp, reg);
+                    ctx->sent = true;
+                    continue;
+                }
+                sendVal = want;
+            }
+            BOOL ok = FALSE, readOk = FALSE;
             DWORD vcpType = 0, curVal = 0, maxVal = 0;
-            BOOL readOk = GetVCPFeatureAndVCPFeatureReply(
-                mons[i].hPhysicalMonitor, vcp, &vcpType, &curVal, &maxVal);
+            if (ctx->feature == FEAT_ELMB) {
+                // Every ELMB write makes the ASUS show its on-screen notice, and reads often fail
+                // for a moment after a write (seen 2026-11-19: rewriting until it read back showed
+                // the notice 2-3 times). So: nothing if it already has the value; otherwise one
+                // write, then reads only. It is written again only when a read succeeds with the
+                // wrong value (e.g. dropped while the monitor was resyncing after the switch to
+                // 140 Hz), at most twice more.
+                for (int k = 0; k < 3 && !readOk; k++) {
+                    if (k) Sleep(150);
+                    readOk = GetVCPFeatureAndVCPFeatureReply(
+                        mons[i].hPhysicalMonitor, vcp, &vcpType, &curVal, &maxVal);
+                }
+                if (readOk && curVal == sendVal) {
+                    Log("  DDC [%s] %s %d: already set", desc, kFeatureNames[ctx->feature], ctx->value);
+                    ctx->sent = true;
+                    continue;
+                }
+                int writes = 0;
+                ok = SetVCPFeature(mons[i].hPhysicalMonitor, vcp, sendVal);
+                writes++;
+                readOk = FALSE;
+                for (int k = 0; k < 8; k++) {
+                    Sleep(400);
+                    readOk = GetVCPFeatureAndVCPFeatureReply(
+                        mons[i].hPhysicalMonitor, vcp, &vcpType, &curVal, &maxVal);
+                    if (!readOk) continue;                 // busy: just read again
+                    if (curVal == sendVal) break;
+                    if (writes >= 3) break;
+                    ok = SetVCPFeature(mons[i].hPhysicalMonitor, vcp, sendVal);
+                    writes++;
+                    readOk = FALSE;
+                }
+                if (writes > 1) Log("  DDC [%s] %s %d: written %d times", desc,
+                                    kFeatureNames[ctx->feature], ctx->value, writes);
+            } else {
+                ok = SetVCPFeature(mons[i].hPhysicalMonitor, vcp, sendVal);
+                // The monitor silently drops a command sent right after another one (seen on the
+                // KTC M27P6: dimming + brightness back-to-back left brightness unchanged).
+                // DDC/CI asks for ~50 ms after a write; 120 ms was reliable in testing.
+                Sleep(120);
+                readOk = GetVCPFeatureAndVCPFeatureReply(
+                    mons[i].hPhysicalMonitor, vcp, &vcpType, &curVal, &maxVal);
+            }
+            ctx->sent = true;
             Log("  DDC [%s] %s %d: VCP 0x%02X=%lu set=%s readback=%s cur=%lu max=%lu",
-                desc, kFeatureNames[ctx->feature], ctx->value, (unsigned)vcp, val,
+                desc, kFeatureNames[ctx->feature], ctx->value, (unsigned)vcp, sendVal,
                 ok ? "OK" : "FAIL",
                 readOk ? "OK" : "FAIL",
                 curVal, maxVal);
@@ -1787,6 +2010,124 @@ static void SetMonBrightness(int level)
 static void SetMonPictureMode(int mode)
 {
     if (SetMonFeature(FEAT_PICMODE, mode)) Sleep(400);
+}
+
+// Reads one VCP code with a few tries (reads fail now and then, e.g. right after a write)
+static bool ReadVcpRetry(HANDLE h, BYTE code, DWORD& cur, DWORD& max)
+{
+    for (int k = 0; k < 4; k++) {
+        if (k) Sleep(150);
+        DWORD t = 0;
+        if (GetVCPFeatureAndVCPFeatureReply(h, code, &t, &cur, &max)) return true;
+    }
+    return false;
+}
+
+struct AsusModeReadCtx { int mode; Config::ModeValues mv; bool found; };
+
+// Reads the active picture mode of the ASUS and the values the app sends per mode. A value
+// that cannot be read, or reads as something the app does not know (e.g. sRGB locks the color
+// temperature), is -1. Brightness is -1 while uniform brightness or ELMB is on: 0x10 then
+// shows their own level, not the mode's.
+static BOOL CALLBACK ReadAsusModeProc(HMONITOR hmon, HDC, LPRECT, LPARAM lParam)
+{
+    AsusModeReadCtx* ctx = (AsusModeReadCtx*)lParam;
+    if (MonitorKindOf(hmon) != MON_ASUS) return TRUE;
+    DWORD count = 0;
+    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &count) || count == 0) return TRUE;
+    std::vector<PHYSICAL_MONITOR> mons(count);
+    if (!GetPhysicalMonitorsFromHMONITOR(hmon, count, mons.data())) return TRUE;
+    HANDLE h = mons[0].hPhysicalMonitor;
+    DWORD cur = 0, max = 0;
+    if (ReadVcpRetry(h, 0xDC, cur, max)) {
+        ctx->found = true;
+        ctx->mode  = (int)cur;
+        Config::ModeValues mv = { -1, -1, -1, -1, -1, -1 };
+        bool ownBrightness = false;  // uniform brightness or ELMB on
+        if (ReadVcpRetry(h, 0xFD, cur, max) && (cur & kAsusUniformBit)) ownBrightness = true;
+        if (ReadVcpRetry(h, 0xEE, cur, max) && cur == 1) ownBrightness = true;
+        if (!ownBrightness && ReadVcpRetry(h, 0x10, cur, max) && cur <= 100) mv.brightness = (int)cur;
+        if (ReadVcpRetry(h, 0x12, cur, max) && cur <= 100) mv.contrast   = (int)cur;
+        if (ReadVcpRetry(h, 0x8A, cur, max) && cur <= 100) mv.saturation = (int)cur;
+        if (ReadVcpRetry(h, 0x72, cur, max)) {
+            int g = ((int)(cur >> 8) + 100) / 10;  // 0x7800 -> 22
+            if (NamedIndex(kAsusGammas, COUNT_OF(kAsusGammas), g) >= 0 && (cur & 0xFF) == 0) mv.gamma = g;
+        }
+        if (ReadVcpRetry(h, 0x14, cur, max) &&
+            NamedIndex(kAsusColorTemps, COUNT_OF(kAsusColorTemps), (int)cur) >= 0) mv.colorTemp = (int)cur;
+        if (ReadVcpRetry(h, 0x87, cur, max) && cur <= 100 && cur % 10 == 0) mv.sharpness = (int)cur / 10;
+        ctx->mv = mv;
+    }
+    DestroyPhysicalMonitors(count, mons.data());
+    return ctx->found ? FALSE : TRUE;
+}
+
+static bool ReadAsusModeValues(int& mode, Config::ModeValues& mv)
+{
+    AsusModeReadCtx ctx = {};
+    ctx.found = false;
+    EnumDisplayMonitors(nullptr, nullptr, ReadAsusModeProc, (LPARAM)&ctx);
+    if (!ctx.found) return false;
+    mode = ctx.mode;
+    mv   = ctx.mv;
+    return true;
+}
+
+static void SaveConfig();
+
+// Stores the values of the mode the ASUS is in now as that mode's own values
+static bool StoreModeValues(int expectedMode, int* storedMode = nullptr)
+{
+    int mode = -1;
+    Config::ModeValues mv;
+    if (!ReadAsusModeValues(mode, mv)) { Log("Picture mode: cannot read the ASUS"); return false; }
+    if (expectedMode >= 0 && mode != expectedMode) {
+        Log("Picture mode: ASUS reads mode %d, expected %d — values not stored", mode, expectedMode);
+        return false;
+    }
+    if (NamedIndex(kAsusPicModes, COUNT_OF(kAsusPicModes), mode) < 0) {
+        Log("Picture mode: unknown mode %d — values not stored", mode);
+        return false;
+    }
+    EnterCriticalSection(&g_cfgLock);
+    // A value that could not be read this time (e.g. brightness while ELMB or uniform brightness
+    // is on) keeps the one stored before
+    auto old = g_cfg.modeValues.find(mode);
+    if (old != g_cfg.modeValues.end()) {
+        const Config::ModeValues& o = old->second;
+        if (mv.brightness < 0) mv.brightness = o.brightness;
+        if (mv.contrast   < 0) mv.contrast   = o.contrast;
+        if (mv.saturation < 0) mv.saturation = o.saturation;
+        if (mv.gamma      < 0) mv.gamma      = o.gamma;
+        if (mv.colorTemp  < 0) mv.colorTemp  = o.colorTemp;
+        if (mv.sharpness  < 0) mv.sharpness  = o.sharpness;
+    }
+    g_cfg.modeValues[mode] = mv;
+    LeaveCriticalSection(&g_cfgLock);
+    if (storedMode) *storedMode = mode;
+    Log("Picture mode %d: own values stored (brightness %d, contrast %d, saturation %d, gamma %d, "
+        "color temp %d, sharpness %d)", mode, mv.brightness, mv.contrast, mv.saturation, mv.gamma,
+        mv.colorTemp, mv.sharpness);
+    return true;
+}
+
+// Own values of a picture mode the ASUS was just switched to. The first time a mode is used,
+// its values are read before anything is written into it and kept in the .ini.
+static bool ModeValuesFor(int mode, Config::ModeValues& mv)
+{
+    if (mode < 0) return false;
+    EnterCriticalSection(&g_cfgLock);
+    auto it = g_cfg.modeValues.find(mode);
+    bool have = it != g_cfg.modeValues.end();
+    if (have) mv = it->second;
+    LeaveCriticalSection(&g_cfgLock);
+    if (have) return true;
+    if (!StoreModeValues(mode)) return false;
+    SaveConfig();
+    EnterCriticalSection(&g_cfgLock);
+    mv = g_cfg.modeValues[mode];
+    LeaveCriticalSection(&g_cfgLock);
+    return true;
 }
 
 static void RestoreSharpnessAfterHdrTransition(int level)
@@ -2317,6 +2658,7 @@ static GameProfile DesktopProfile()
     p.saturation   = g_cfg.saturationDesktop;
     p.gamma        = g_cfg.gammaDesktop;
     p.colorTemp    = g_cfg.colorTempDesktop;
+    p.uniformBright = g_cfg.uniformBrightDesktop;
     LeaveCriticalSection(&g_cfgLock);
     return p;
 }
@@ -2330,18 +2672,135 @@ static GameProfile ProfileOrDesktop(const std::string& path)
     return DesktopProfile();
 }
 
+// =============================================================================
+// ELMB refresh rate (ASUS): ELMB only works at 140 Hz
+// =============================================================================
+// Refresh rate of the active ASUS path in Hz (0 if there is none); 'path' / 'hmon' get it
+static double AsusRefreshHz(HMONITOR* hmonOut = nullptr)
+{
+    std::vector<DISPLAYCONFIG_PATH_INFO> p;
+    std::vector<DISPLAYCONFIG_MODE_INFO> m;
+    if (!QPaths(p, m)) return 0;
+    for (auto& pi : p) {
+        if (!(pi.flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+        HMONITOR hmon = HMonitorOfPath(pi);
+        if (!hmon || MonitorKindOf(hmon) != MON_ASUS) continue;
+        if (hmonOut) *hmonOut = hmon;
+        const DISPLAYCONFIG_RATIONAL& rr = pi.targetInfo.refreshRate;
+        return rr.Denominator ? (double)rr.Numerator / rr.Denominator : 0;
+    }
+    return 0;
+}
+
+static bool AsusAt140() { double hz = AsusRefreshHz(); return hz > 139.0 && hz < 141.0; }
+
+// An SDR profile with ELMB switches the ASUS to the 140 Hz mode of its current resolution
+// while the game runs. Like the primary display switch, the whole configuration is saved first
+// (RestorePrimaryDisplay gives it back exactly, e.g. 279.96 Hz) and the change is dynamic, not
+// stored by Windows (the flag file lets the next start undo it after a crash).
+static bool ApplyElmbRefresh()
+{
+    if (g_refreshSwitched) return true;
+    std::vector<DISPLAYCONFIG_PATH_INFO> p;
+    std::vector<DISPLAYCONFIG_MODE_INFO> m;
+    HMONITOR hmon = nullptr;
+    double hz = AsusRefreshHz(&hmon);
+    if (!hmon) { Log("ELMB: no active ASUS monitor — refresh rate not changed"); return false; }
+    if (hz > 139.0 && hz < 141.0) { Log("ELMB: the ASUS is already at %.2f Hz", hz); return true; }
+    if (!QPaths(p, m)) { Log("ELMB: cannot query the display configuration"); return false; }
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    DEVMODEW cur = {};
+    cur.dmSize = sizeof(cur);
+    if (!GetMonitorInfoW(hmon, (MONITORINFO*)&mi) ||
+        !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &cur)) {
+        Log("ELMB: cannot read the ASUS display mode — refresh rate not changed");
+        return false;
+    }
+    // The listed mode closest to 140 Hz with the same resolution and color depth
+    DEVMODEW best = {}, dm = {};
+    dm.dmSize = sizeof(dm);
+    bool found = false;
+    for (DWORD i = 0; EnumDisplaySettingsW(mi.szDevice, i, &dm); i++) {
+        if (dm.dmPelsWidth != cur.dmPelsWidth || dm.dmPelsHeight != cur.dmPelsHeight ||
+            dm.dmBitsPerPel != cur.dmBitsPerPel) continue;
+        if (dm.dmDisplayFrequency < 139 || dm.dmDisplayFrequency > 141) continue;
+        if (!found || abs((int)dm.dmDisplayFrequency - 140) < abs((int)best.dmDisplayFrequency - 140)) {
+            best  = dm;
+            found = true;
+        }
+    }
+    if (!found) {
+        Log("ELMB: no 140 Hz mode at %lux%lu — refresh rate not changed", cur.dmPelsWidth, cur.dmPelsHeight);
+        return false;
+    }
+    const bool first = !g_displaySaved;
+    if (first) {
+        g_savedPaths = p;
+        g_savedModes = m;
+        WritePrimaryFlag();  // before the change: a crash must be able to undo it
+    }
+    best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    LONG r = ChangeDisplaySettingsExW(mi.szDevice, &best, nullptr, 0, nullptr);  // 0: not stored
+    if (r != DISP_CHANGE_SUCCESSFUL) {
+        Log("ELMB: switching the ASUS to %lu Hz FAILED (%ld)", best.dmDisplayFrequency, r);
+        if (first) DeleteFileA(PrimaryFlagPath().c_str());
+        return false;
+    }
+    g_displaySaved    = true;
+    g_refreshSwitched = true;
+    Log("ELMB: ASUS switched from %.2f Hz to %lu Hz", hz, best.dmDisplayFrequency);
+    Sleep(1500);  // the monitor resyncs; DDC/CI may not answer meanwhile
+    return true;
+}
+
+// ELMB was turned on by the app (and has not been turned off since): only what the app turned
+// on is turned off again, a user's own ELMB is left alone
+static volatile bool g_elmbOn = false;
+
 // Sends a set of monitor values; each monitor only gets the settings it has (MapFeature).
-// Always: KTC dimming (0 = leave alone) and sharpness (-1 = leave alone).
+// Always: KTC dimming (0 = leave alone), sharpness and the ASUS uniform brightness
+// (-1 = leave alone; owner's choice 2026-11-19: it applies to HDR games too).
 // sdrValues (SDR game / desktop; with HDR on the monitor drives the picture itself):
 // brightness and the ASUS picture mode, contrast, saturation, gamma and color temperature
 // (-1 = leave alone). The picture mode goes first: switching it reloads the other values.
 // afterHdrOff: an HDR -> SDR switch just happened, so wait for the monitor to settle and
 // send sharpness with retries (the switch resets VCP 0x87).
-static void ApplyProfileValues(const GameProfile& p, bool sdrValues, bool afterHdrOff)
+static void ApplyProfileValues(const GameProfile& pIn, bool sdrValues, bool afterHdrOff)
 {
     if (afterHdrOff) Sleep(500);
-    if (sdrValues) SetMonPictureMode(p.pictureMode);
+    GameProfile p = pIn;
+    // A profile that picks a picture mode gets that mode's own values for every setting it
+    // leaves "don't change" (ModeValuesFor): values written into the mode by the desktop or
+    // another profile do not carry over (the monitor keeps only one set per mode)
+    Config::ModeValues mv;
+    bool haveMode = false;
+    if (sdrValues) {
+        SetMonPictureMode(p.pictureMode);
+        haveMode = ModeValuesFor(p.pictureMode, mv);
+    }
+    if (haveMode) {
+        if (p.contrast   < 0) p.contrast   = mv.contrast;
+        if (p.saturation < 0) p.saturation = mv.saturation;
+        if (p.gamma      < 0) p.gamma      = mv.gamma;
+        if (p.colorTemp  < 0) p.colorTemp  = mv.colorTemp;
+        if (p.sharpness  < 0) p.sharpness  = mv.sharpness;
+    }
     SetMonLocalDimming(p.localDimming);
+    // ELMB (SDR profile, ASUS at 140 Hz): it excludes uniform brightness, which is sent off.
+    // ELMB off goes before uniform brightness (with uniform on, ELMB cannot be written) and
+    // ELMB on after it.
+    const bool elmb = sdrValues && p.elmb && AsusAt140();
+    if (sdrValues && !elmb && g_elmbOn) {
+        SetMonFeature(FEAT_ELMB, 0);
+        g_elmbOn = false;
+    }
+    // Before brightness: the uniform mode and ELMB keep their own brightness level (ASUS
+    // remembers one per mode), so the profile's brightness must go to the mode that is now active
+    SetMonFeature(FEAT_UNIFORM, elmb ? 0 : p.uniformBright);
+    if (elmb && SetMonFeature(FEAT_ELMB, 1)) g_elmbOn = true;
+    // The mode's brightness only for the mode's own level: ELMB and uniform brightness keep theirs
+    if (haveMode && p.brightness < 0 && !elmb && p.uniformBright != 1) p.brightness = mv.brightness;
     if (sdrValues) {
         SetMonBrightness(p.brightness);
         SetMonFeature(FEAT_CONTRAST,   p.contrast);
@@ -2426,18 +2885,37 @@ static DWORD WINAPI MonitorThread(LPVOID)
             frozen = nullptr;
             Log("Primary display: %s %s", name, ok ? "thawed" : "could NOT be thawed");
         };
-        {
-            GameProfile pp;
-            if (FindProfile(path, pp) && (pp.primary || pp.othersOff)) {
-                wantPrimary   = true;
-                wantOthersOff = pp.othersOff;
-                primaryHolders.insert(pid);
-                primaryIdleSince = 0;
-                if (!g_primarySwitched || (wantOthersOff && !g_othersOff)) {
-                    frozen = FreezeNewProcess(pid, h, name);
-                    if (cls != 1) { ApplyDisplayOverride(wantOthersOff); thaw(); }
+        GameProfile pp;
+        if (FindProfile(path, pp)) {
+            if (pp.primary || pp.othersOff) {
+                bool needSwitch = !g_primarySwitched || (pp.othersOff && !g_othersOff);
+                // Checked before HDR is turned on: right after an HDR switch the monitor
+                // resyncs and a DDC/CI read can fail (it would look switched off)
+                if (needSwitch && SupportedMonitorIsOff()) {
+                    Log("Primary display: the supported monitor is switched off — not switched, "
+                        "%s opens on the current primary", name);
+                } else {
+                    wantPrimary   = true;
+                    wantOthersOff = pp.othersOff;
+                    primaryHolders.insert(pid);
+                    primaryIdleSince = 0;
+                    if (needSwitch) {
+                        frozen = FreezeNewProcess(pid, h, name);
+                        if (cls != 1) ApplyDisplayOverride(wantOthersOff);
+                    }
                 }
             }
+            // ELMB (SDR profile): the ASUS goes to 140 Hz before the game starts (its values,
+            // ELMB included, are sent below). Restored with the primary display switch.
+            if (cls == -1 && pp.elmb) {
+                primaryHolders.insert(pid);
+                primaryIdleSince = 0;
+                if (!g_refreshSwitched) {
+                    if (!frozen) frozen = FreezeNewProcess(pid, h, name);
+                    ApplyElmbRefresh();
+                }
+            }
+            if (cls != 1) thaw();
         }
         if (cls == 1) {
             Log("Game detected: %s (PID %lu)", name, pid);
@@ -2473,6 +2951,8 @@ static DWORD WINAPI MonitorThread(LPVOID)
                         Sleep(500);
                         SetMonSharpness(prof.sharpness);
                     }
+                    // ASUS uniform brightness: also in HDR (read-modify-write with retries)
+                    SetMonFeature(FEAT_UNIFORM, prof.uniformBright);
 
                     sdrDimmingActive = false;  // HDR takes precedence
                     hdrActive = true;
@@ -2497,6 +2977,7 @@ static DWORD WINAPI MonitorThread(LPVOID)
         thaw();  // never leave it frozen
     };
 
+    std::vector<DWORD> pidBuf(1024);  // EnumProcesses buffer, grown when full
     while (WaitForSingleObject(g_stopEvent, 100) == WAIT_TIMEOUT)
     {
         // --- Check for exited HDR games ---
@@ -2537,7 +3018,8 @@ static DWORD WINAPI MonitorThread(LPVOID)
                     if (g != games.end()) h = g->second;
                     else { auto sg = sdrGames.find(*it); if (sg != sdrGames.end()) h = sg->second; }
                     GameProfile pp;
-                    if (!h || !FindProfile(HandlePath(h), pp) || !(pp.primary || pp.othersOff))
+                    if (!h || !FindProfile(HandlePath(h), pp) ||
+                        !(pp.primary || pp.othersOff || (pp.elmb && !pp.hdr)))
                         it = primaryHolders.erase(it);
                     else ++it;
                 }
@@ -2627,15 +3109,21 @@ static DWORD WINAPI MonitorThread(LPVOID)
             }
         }
 
-        // --- Snapshot new processes ---
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap == INVALID_HANDLE_VALUE) continue;
+        // --- Scan for new processes ---
+        // EnumProcesses lists PIDs only. A Toolhelp snapshot gathers every process's details
+        // (~7 ms CPU with ~350 processes), which at 10 scans a second kept ~10-17% of a core busy.
+        DWORD pidBytes = 0;
+        bool pidsOk;
+        while ((pidsOk = EnumProcesses(pidBuf.data(), (DWORD)(pidBuf.size() * sizeof(DWORD)), &pidBytes) != FALSE) &&
+               pidBytes == pidBuf.size() * sizeof(DWORD))
+            pidBuf.resize(pidBuf.size() * 2);  // buffer full: some PIDs may be missing, grow it
+        if (!pidsOk) continue;
+        const size_t pidCount = pidBytes / sizeof(DWORD);
 
         std::set<DWORD> alive;  // PIDs alive this scan — used to purge dead PIDs from 'seen'
-        PROCESSENTRY32 pe = {};  pe.dwSize = sizeof(pe);
-        if (Process32First(snap, &pe)) {
-            do {
-                DWORD pid = pe.th32ProcessID;
+        {
+            for (size_t k = 0; k < pidCount; ++k) {
+                DWORD pid = pidBuf[k];
                 alive.insert(pid);
                 if (seen.count(pid) || games.count(pid) || sdrGames.count(pid)) continue;
 
@@ -2666,9 +3154,8 @@ static DWORD WINAPI MonitorThread(LPVOID)
                 openFails.erase(pid);
                 track(pid, hProc, path, cls);
 
-            } while (Process32Next(snap, &pe));
+            }
         }
-        CloseHandle(snap);
 
         // --- Web apps with a profile: their window plays the part of the process ---
         if (++webTick >= 10) {
@@ -2705,10 +3192,16 @@ static DWORD WINAPI MonitorThread(LPVOID)
             primaryCheckTick = 0;
             EnsureDisplayOverride();
         }
-        if (g_primarySwitched && primaryHolders.empty()) {
+        if (g_displaySaved && primaryHolders.empty()) {
             if (!primaryIdleSince) primaryIdleSince = GetTickCount64();
             if (GetTickCount64() - primaryIdleSince >= kHdrOffGraceMs) {
-                Log("No game needs the primary display any more — restoring the previous configuration");
+                // ELMB still on (e.g. another SDR game kept the monitor): off while still at 140 Hz
+                if (g_elmbOn) {
+                    Log("ELMB: turning it off before the refresh rate goes back");
+                    SetMonFeature(FEAT_ELMB, 0);
+                    g_elmbOn = false;
+                }
+                Log("No game needs the primary display / 140 Hz any more — restoring the previous configuration");
                 RestorePrimaryDisplay();
                 primaryIdleSince = 0;
             }
@@ -2783,6 +3276,7 @@ static DWORD WINAPI MonitorThread(LPVOID)
     } else if (sdrDimmingActive) {
         ApplyDesktopValues(false);
     }
+    if (g_elmbOn) { SetMonFeature(FEAT_ELMB, 0); g_elmbOn = false; }
     for (auto& kv : games)    CloseTracked(kv.second);
     for (auto& kv : sdrGames) CloseTracked(kv.second);
     RestorePrimaryDisplay();
@@ -2796,6 +3290,46 @@ static DWORD WINAPI MonitorThread(LPVOID)
 // =============================================================================
 #define WM_UPDATE_AVAILABLE (WM_APP + 3)
 #define WM_MIGRATION_NOTICE (WM_APP + 4)   // startup balloon: old config migrated, folders discarded
+#define WM_MODES_READ       (WM_APP + 5)   // balloon: picture modes read (wParam = count + 1, 0 = failed)
+#define WM_MODE_SAVED       (WM_APP + 6)   // balloon: current mode stored (wParam = mode + 1, 0 = failed)
+
+// Menu "Read each picture mode's own values" (after resetting the modes in the monitor's OSD):
+// goes through every picture mode, stores its values and puts the starting mode back. Only
+// reads: nothing but the mode itself is written. Not with HDR on (the mode is locked then).
+static volatile LONG g_readingModes = 0;
+static DWORD WINAPI ReadAllModesThread(LPVOID)
+{
+    int start = -1;
+    Config::ModeValues startValues;
+    int read = 0;
+    bool ok = !IsHDROn() && ReadAsusModeValues(start, startValues);
+    if (ok) {
+        Log("Picture modes: reading every mode's own values (started in mode %d)", start);
+        for (auto& pm : kAsusPicModes) {
+            SetMonFeature(FEAT_PICMODE, pm.value);
+            Sleep(800);  // the mode loads its values
+            if (StoreModeValues(pm.value)) read++;
+        }
+        if (start >= 0) SetMonPictureMode(start);
+        SaveConfig();
+    }
+    Log("Picture modes: %d of %d read%s", read, (int)COUNT_OF(kAsusPicModes), ok ? "" : " (HDR on or no ASUS)");
+    if (g_trayWnd) PostMessageA(g_trayWnd, WM_MODES_READ, ok ? (WPARAM)read + 1 : 0, 0);
+    g_readingModes = 0;
+    return 0;
+}
+
+// Menu "Save the current mode's values as its own": only the mode the ASUS is in now (set and
+// adjusted by the user in the OSD); the other modes keep what was stored for them
+static DWORD WINAPI SaveCurrentModeThread(LPVOID)
+{
+    int mode = -1;
+    bool ok = !IsHDROn() && StoreModeValues(-1, &mode);
+    if (ok) SaveConfig();
+    if (g_trayWnd) PostMessageA(g_trayWnd, WM_MODE_SAVED, ok ? (WPARAM)mode + 1 : 0, 0);
+    g_readingModes = 0;
+    return 0;
+}
 
 struct UpdateInfo { char tag[64]; char dlUrl[512]; };
 
@@ -2997,6 +3531,9 @@ cleanup:
 #define ID_DESK_PIC_0     350   // 350-359: picture mode Don't change + kAsusPicModes
 #define ID_DESK_GAMMA_0   360   // 360-365: gamma Don't change + kAsusGammas
 #define ID_DESK_CT_0      370   // 370-378: color temperature Don't change + kAsusColorTemps
+#define ID_DESK_UB_0      380   // 380-382: uniform brightness Don't change + kAsusUniform
+#define ID_DESK_READMODES 390   // read every picture mode's own values
+#define ID_DESK_SAVEMODE  391   // store the current picture mode's values only
 
 #define ID_VIDEO_BROWSER  314
 
@@ -3451,9 +3988,12 @@ static void ShowNumDialog(const char* title, int* value, int minV, int maxV, boo
 #define IDC_PROF_GAM_COMBO     447
 #define IDC_PROF_CT_LABEL      448
 #define IDC_PROF_CT_COMBO      449
+#define IDC_PROF_UB_LABEL      450   // ASUS uniform brightness (HDR and SDR)
+#define IDC_PROF_UB_COMBO      451
 #define IDC_PROF_BYNAME_CHECK  452
 #define IDC_PROF_PRIMARY_CHECK 453
 #define IDC_PROF_OTHERSOFF_CHECK 454
+#define IDC_PROF_ELMB_CHECK    455   // ASUS ELMB (SDR only, excludes uniform brightness)
 
 struct ProfEditData {
     GameProfile p;      // values being edited
@@ -3469,10 +4009,10 @@ struct ProfEditData {
 static bool ShowsKtcSettings(int kinds)  { return (kinds & MON_KTC) != 0 || kinds == 0; }
 static bool ShowsAsusSettings(int kinds) { return (kinds & MON_ASUS) != 0; }
 
-// Rows under the HDR box: sharpness and brightness always, KTC dimming, five ASUS settings
+// Rows under the HDR box: sharpness and brightness always, KTC dimming, six ASUS settings
 static int ProfEditRows(int kinds)
 {
-    return 2 + (ShowsKtcSettings(kinds) ? 1 : 0) + (ShowsAsusSettings(kinds) ? 5 : 0);
+    return 2 + (ShowsKtcSettings(kinds) ? 1 : 0) + (ShowsAsusSettings(kinds) ? 7 : 0);
 }
 
 // SDR-only settings (brightness and the ASUS ones) are greyed out while the HDR box is
@@ -3484,11 +4024,19 @@ static void ProfEditUpdateSdrFields(HWND hwnd)
         IDC_PROF_BRIGHT_LABEL, IDC_PROF_BRIGHT_EDIT, IDC_PROF_BRIGHT_SPIN,
         IDC_PROF_PIC_LABEL, IDC_PROF_PIC_COMBO, IDC_PROF_CON_LABEL, IDC_PROF_CON_COMBO,
         IDC_PROF_SAT_LABEL, IDC_PROF_SAT_COMBO, IDC_PROF_GAM_LABEL, IDC_PROF_GAM_COMBO,
-        IDC_PROF_CT_LABEL, IDC_PROF_CT_COMBO
+        IDC_PROF_CT_LABEL, IDC_PROF_CT_COMBO, IDC_PROF_ELMB_CHECK
     };
     for (int id : kSdrIds) {
         HWND h = GetDlgItem(hwnd, id);
         if (h) EnableWindow(h, on);
+    }
+    // ELMB and uniform brightness exclude each other (the monitor turns ELMB off): with ELMB
+    // in an SDR profile uniform brightness is sent off and its row is greyed out
+    bool elmb = on && SendDlgItemMessageA(hwnd, IDC_PROF_ELMB_CHECK, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const int ubIds[] = { IDC_PROF_UB_LABEL, IDC_PROF_UB_COMBO };
+    for (int id : ubIds) {
+        HWND h = GetDlgItem(hwnd, id);
+        if (h) EnableWindow(h, !elmb);
     }
 }
 
@@ -3509,7 +4057,7 @@ static LRESULT CALLBACK ProfEditDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         SystemParametersInfoA(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
         d->hFont = CreateFontIndirectA(&ncm.lfMessageFont);
 
-        int gap = S(8), bw = S(80), bh = S(26), lw = S(150), cw = S(150), ew = S(60), sw = S(18);
+        int gap = S(8), bw = S(80), bh = S(26), lw = S(150), cw = S(150);
         const int cx = gap + lw + gap;  // x of the value controls
 
         // Row 0 — HDR on/off for this game
@@ -3594,6 +4142,25 @@ static LRESULT CALLBACK ProfEditDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             y += S(36);
         }
 
+        // ELMB (ASUS, SDR only) — above uniform brightness, which it greys out
+        if (ShowsAsusSettings(d->kinds)) {
+            HWND hEl = CreateWindowA("BUTTON", L->profElmb,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                gap, y, rc.right - gap * 2, S(22), hwnd, (HMENU)IDC_PROF_ELMB_CHECK, nullptr, nullptr);
+            SendMessageA(hEl, WM_SETFONT, (WPARAM)d->hFont, FALSE);
+            SendMessageA(hEl, BM_SETCHECK, d->p.elmb ? BST_CHECKED : BST_UNCHECKED, 0);
+            y += S(36);
+        }
+
+        // Uniform brightness (ASUS, also with HDR)
+        if (ShowsAsusSettings(d->kinds)) {
+            snprintf(lbl, sizeof(lbl), "%s:", L->menuUniform);
+            label(lbl, IDC_PROF_UB_LABEL);
+            CreateTableCombo(hwnd, IDC_PROF_UB_COMBO, cx, y, cw, S(120),
+                             kAsusUniform, COUNT_OF(kAsusUniform), d->p.uniformBright, d->hFont);
+            y += S(36);
+        }
+
         // Picture mode (ASUS, SDR only) — before the values it reloads
         if (ShowsAsusSettings(d->kinds)) {
             snprintf(lbl, sizeof(lbl), "%s:", L->menuPicMode);
@@ -3605,18 +4172,9 @@ static LRESULT CALLBACK ProfEditDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 
         // Brightness (SDR only)
         {
+            // "Don't change" leaves the picture mode's own brightness
             label(L->profBrightField, IDC_PROF_BRIGHT_LABEL);
-            HWND hE3 = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", nullptr,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER,
-                cx, y, ew, S(22), hwnd, (HMENU)IDC_PROF_BRIGHT_EDIT, nullptr, nullptr);
-            SendMessageA(hE3, WM_SETFONT, (WPARAM)d->hFont, FALSE);
-            SendMessageA(hE3, EM_LIMITTEXT, 3, 0);
-            HWND hSp = CreateWindowExA(0, UPDOWN_CLASSA, nullptr,
-                WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS,
-                0, 0, sw, S(22), hwnd, (HMENU)IDC_PROF_BRIGHT_SPIN, nullptr, nullptr);
-            SendMessageA(hSp, UDM_SETBUDDY,   (WPARAM)hE3, 0);
-            SendMessageA(hSp, UDM_SETRANGE32, 0, 100);
-            SendMessageA(hSp, UDM_SETPOS32,   0, d->p.brightness);
+            CreateKeepValueCombo(hwnd, IDC_PROF_BRIGHT_EDIT, cx, y, cw, S(220), d->p.brightness, 100, d->hFont);
             y += S(36);
         }
 
@@ -3653,7 +4211,7 @@ static LRESULT CALLBACK ProfEditDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
     case WM_COMMAND:
-        if (LOWORD(wp) == IDC_PROF_HDR_CHECK) {
+        if (LOWORD(wp) == IDC_PROF_HDR_CHECK || LOWORD(wp) == IDC_PROF_ELMB_CHECK) {
             ProfEditUpdateSdrFields(hwnd);
         } else if (LOWORD(wp) == IDC_PROF_OK || LOWORD(wp) == IDOK) {  // IDOK: Enter via IsDialogMessage
             GameProfile np = d->p;
@@ -3666,19 +4224,16 @@ static LRESULT CALLBACK ProfEditDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             HWND hC2 = GetDlgItem(hwnd, IDC_PROF_SHARP_COMBO);
             int s2 = (int)SendMessageA(hC2, CB_GETCURSEL, 0, 0);
             if (s2 != CB_ERR) np.sharpness = (int)(DWORD)SendMessageA(hC2, CB_GETITEMDATA, s2, 0);
+            HWND hUb = GetDlgItem(hwnd, IDC_PROF_UB_COMBO);    // absent when no ASUS is shown
+            if (hUb) np.uniformBright = ReadTableCombo(hUb, np.uniformBright);
             // HDR profile: the SDR-only values are not used, keep what they had
             if (!hdr) {
-                char buf[16] = {};
-                GetWindowTextA(GetDlgItem(hwnd, IDC_PROF_BRIGHT_EDIT), buf, sizeof(buf));
-                if (!buf[0]) {  // empty is not 0: ask for a value instead of saving one
-                    MessageBeep(MB_ICONWARNING);
-                    SetFocus(GetDlgItem(hwnd, IDC_PROF_BRIGHT_EDIT));
+                HWND hBr = GetDlgItem(hwnd, IDC_PROF_BRIGHT_EDIT);
+                if (!ReadKeepValueCombo(hBr, 100, np.brightness)) {
+                    MessageBeep(MB_ICONWARNING);  // not a number: let the user fix it
+                    SetFocus(hBr);
                     return 0;
                 }
-                int bright = atoi(buf);
-                if (bright < 0)   bright = 0;
-                if (bright > 100) bright = 100;
-                np.brightness = bright;
                 if (ShowsAsusSettings(d->kinds)) {
                     const int keepIds[] = { IDC_PROF_CON_COMBO, IDC_PROF_SAT_COMBO };
                     int* const keepVals[] = { &np.contrast, &np.saturation };
@@ -3693,6 +4248,7 @@ static LRESULT CALLBACK ProfEditDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                     np.pictureMode = ReadTableCombo(GetDlgItem(hwnd, IDC_PROF_PIC_COMBO), np.pictureMode);
                     np.gamma       = ReadTableCombo(GetDlgItem(hwnd, IDC_PROF_GAM_COMBO), np.gamma);
                     np.colorTemp   = ReadTableCombo(GetDlgItem(hwnd, IDC_PROF_CT_COMBO),  np.colorTemp);
+                    np.elmb = SendDlgItemMessageA(hwnd, IDC_PROF_ELMB_CHECK, BM_GETCHECK, 0, 0) == BST_CHECKED;
                 }
             }
             HWND hBn = GetDlgItem(hwnd, IDC_PROF_BYNAME_CHECK);
@@ -3823,15 +4379,22 @@ static void PopulateProfilesList(HWND lb)
         std::string entry = name + "  [" + (p.hdr ? "HDR" : "SDR") + "]";
         if (p.othersOff)    entry += L == &kES ? "  [solo monitor HDR]" : "  [HDR monitor only]";
         else if (p.primary) entry += L == &kES ? "  [principal]" : "  [primary]";
+        if (!p.hdr && p.elmb) entry += "  [ELMB 140 Hz]";
         if (ShowsKtcSettings(kinds))
             entry += std::string("  ") + L->profDimLabel + " " +
                      dimNames[p.localDimming >= 0 && p.localDimming <= 4 ? p.localDimming : 0];
         if (p.sharpness < 0) snprintf(buf, sizeof(buf), "%s", L->ktcKeep);
         else                 snprintf(buf, sizeof(buf), "%d", p.sharpness);
         entry += std::string("  ") + L->profSharpShort + " " + buf;
+        if (ShowsAsusSettings(kinds) && p.uniformBright >= 0) {
+            char num[16];
+            entry += std::string("  ") + L->menuUniform + ": " +
+                     NamedLabel(kAsusUniform, COUNT_OF(kAsusUniform), p.uniformBright, num, sizeof(num));
+        }
         // Brightness and the ASUS settings only apply to SDR games (ASUS ones only when set)
         if (!p.hdr) {
-            snprintf(buf, sizeof(buf), "  %s %d", L->profBrightShort, p.brightness);
+            if (p.brightness < 0) snprintf(buf, sizeof(buf), "  %s %s", L->profBrightShort, L->ktcKeep);
+            else                  snprintf(buf, sizeof(buf), "  %s %d", L->profBrightShort, p.brightness);
             entry += buf;
         }
         if (!p.hdr && ShowsAsusSettings(kinds)) {
@@ -4137,6 +4700,24 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    if (msg == WM_MODES_READ || msg == WM_MODE_SAVED) {
+        g_nid.uFlags |= NIF_INFO;
+        if (!wp) {
+            snprintf(g_nid.szInfo, sizeof(g_nid.szInfo), "%s", L->msgModesReadFail);
+        } else if (msg == WM_MODES_READ) {
+            snprintf(g_nid.szInfo, sizeof(g_nid.szInfo), L->msgModesRead, (int)wp - 1, (int)COUNT_OF(kAsusPicModes));
+        } else {
+            char num[16];
+            snprintf(g_nid.szInfo, sizeof(g_nid.szInfo), L->msgModeSaved,
+                     NamedLabel(kAsusPicModes, COUNT_OF(kAsusPicModes), (int)wp - 1, num, sizeof(num)));
+        }
+        snprintf(g_nid.szInfoTitle, sizeof(g_nid.szInfoTitle), "HDRAutostart");
+        g_nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        Shell_NotifyIconA(NIM_MODIFY, &g_nid);
+        g_nid.uFlags &= ~NIF_INFO;
+        return 0;
+    }
+
     if (msg == WM_MIGRATION_NOTICE) {
         g_migratedDroppedFolders = false;  // once
         g_nid.uFlags |= NIF_INFO;
@@ -4184,7 +4765,7 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             AppendMenuA(m, MF_SEPARATOR, 0, nullptr);
 
             int deskDim, deskSharp, deskBright, vidDim, vidSharp;
-            int deskPic, deskCon, deskSat, deskGamma, deskCt;
+            int deskPic, deskCon, deskSat, deskGamma, deskCt, deskUb;
             bool browserHdrOn;
             EnterCriticalSection(&g_cfgLock);
             deskDim      = g_cfg.ktcDimmingDesktop;
@@ -4195,6 +4776,7 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             deskSat      = g_cfg.saturationDesktop;
             deskGamma    = g_cfg.gammaDesktop;
             deskCt       = g_cfg.colorTempDesktop;
+            deskUb       = g_cfg.uniformBrightDesktop;
             vidDim       = g_cfg.videoDimming;
             vidSharp     = g_cfg.videoSharpness;
             browserHdrOn = g_cfg.browserHdrEnabled;
@@ -4214,7 +4796,8 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (showAsus)
                 AppendMenuA(deskMenu, MF_POPUP, (UINT_PTR)BuildTableMenu(kAsusPicModes, COUNT_OF(kAsusPicModes),
                             deskPic, ID_DESK_PIC_0), L->menuPicMode);
-            snprintf(lbl, sizeof(lbl), "%s: %d...", L->menuBrightness, deskBright);
+            SharpnessText(sharpTxt, sizeof(sharpTxt), deskBright);
+            snprintf(lbl, sizeof(lbl), "%s: %s...", L->menuBrightness, sharpTxt);
             AppendMenuA(deskMenu, MF_STRING, ID_DESK_BRIGHT, lbl);
             if (showAsus) {
                 SharpnessText(sharpTxt, sizeof(sharpTxt), deskCon);
@@ -4232,6 +4815,13 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             deskGamma, ID_DESK_GAMMA_0), L->menuGamma);
                 AppendMenuA(deskMenu, MF_POPUP, (UINT_PTR)BuildTableMenu(kAsusColorTemps, COUNT_OF(kAsusColorTemps),
                             deskCt, ID_DESK_CT_0), L->menuColorTemp);
+                AppendMenuA(deskMenu, MF_POPUP, (UINT_PTR)BuildTableMenu(kAsusUniform, COUNT_OF(kAsusUniform),
+                            deskUb, ID_DESK_UB_0), L->menuUniform);
+                AppendMenuA(deskMenu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuA(deskMenu, MF_STRING | (g_readingModes ? MF_GRAYED : 0u), ID_DESK_SAVEMODE,
+                            L->menuSaveMode);
+                AppendMenuA(deskMenu, MF_STRING | (g_readingModes ? MF_GRAYED : 0u), ID_DESK_READMODES,
+                            L->menuReadModes);
             }
             // "Desktop (KTC)", "Desktop (ASUS)", "Desktop (KTC + ASUS)"; plain with none connected
             if (kinds == (MON_KTC | MON_ASUS)) snprintf(lbl, sizeof(lbl), "%s (KTC + ASUS)", L->menuDesktop);
@@ -4280,7 +4870,7 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case ID_DESK_BRIGHT: {
             char title[96];
             snprintf(title, sizeof(title), "%s - %s", L->menuBrightness, L->menuDesktop);
-            ShowNumDialog(title, &g_cfg.ktcBrightnessDesktop, 0, 100, true);
+            ShowNumDialog(title, &g_cfg.ktcBrightnessDesktop, 0, 100, true, true);
             break;
         }
         case ID_DESK_CONTRAST: {
@@ -4345,6 +4935,14 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 SetDesktopTableValue(&g_cfg.gammaDesktop, kAsusGammas, id - ID_DESK_GAMMA_0);
             } else if (id >= ID_DESK_CT_0 && id <= ID_DESK_CT_0 + (int)COUNT_OF(kAsusColorTemps)) {
                 SetDesktopTableValue(&g_cfg.colorTempDesktop, kAsusColorTemps, id - ID_DESK_CT_0);
+            } else if (id >= ID_DESK_UB_0 && id <= ID_DESK_UB_0 + (int)COUNT_OF(kAsusUniform)) {
+                SetDesktopTableValue(&g_cfg.uniformBrightDesktop, kAsusUniform, id - ID_DESK_UB_0);
+            } else if (id == ID_DESK_READMODES || id == ID_DESK_SAVEMODE) {
+                if (InterlockedCompareExchange(&g_readingModes, 1, 0) == 0) {
+                    HANDLE t = CreateThread(nullptr, 0,
+                        id == ID_DESK_SAVEMODE ? SaveCurrentModeThread : ReadAllModesThread, nullptr, 0, nullptr);
+                    if (t) CloseHandle(t); else g_readingModes = 0;
+                }
             }
             break;
         }

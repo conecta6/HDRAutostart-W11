@@ -371,7 +371,8 @@ static void PrintHelp(const char* prog)
         "  --delay <ms>       Wait N ms after HDR enable before launching (default: 500)\n"
         "  --watch-window     Log when the game window first appears\n"
         "  --monitor <exe>    Monitor mode: enable HDR when the process is detected\n"
-        "  --help             Show this message\n\n"
+        "  --power-test [n]   ASUS DDC/CI standby/wake test (0xD6=n, 2-5, default 4)\n"
+        "  --help            Show this message\n\n"
         "Examples:\n"
         "  %s \"C:\\Games\\MyGame\\game.exe\"\n"
         "  %s --delay 200 --watch-window \"C:\\Games\\MyGame\\game.exe\"\n"
@@ -675,6 +676,231 @@ static int RunMonitorMode(const Options& opts)
 }
 
 // =============================================================================
+// Power test (--power-test [4|5])
+//
+// Checks whether the ASUS ROG Strix XG27AQWMG (PnP ID AUSAA02) can be put in
+// standby over DDC/CI (VCP 0xD6) and woken again the same way, and whether
+// Windows keeps the display in the desktop layout while it sleeps.
+// =============================================================================
+
+// DDC/CI — declared manually to avoid WIN32_LEAN_AND_MEAN conflicts
+#define PHYSICAL_MONITOR_DESCRIPTION_SIZE 128
+typedef struct _PHYSICAL_MONITOR {
+    HANDLE hPhysicalMonitor;
+    WCHAR  szPhysicalMonitorDescription[PHYSICAL_MONITOR_DESCRIPTION_SIZE];
+} PHYSICAL_MONITOR, *LPPHYSICAL_MONITOR;
+extern "C" {
+    BOOL WINAPI GetNumberOfPhysicalMonitorsFromHMONITOR(HMONITOR, LPDWORD);
+    BOOL WINAPI GetPhysicalMonitorsFromHMONITOR(HMONITOR, DWORD, LPPHYSICAL_MONITOR);
+    BOOL WINAPI DestroyPhysicalMonitors(DWORD, LPPHYSICAL_MONITOR);
+    BOOL WINAPI SetVCPFeature(HANDLE, BYTE, DWORD);
+    BOOL WINAPI GetVCPFeatureAndVCPFeatureReply(HANDLE, BYTE, LPDWORD, LPDWORD, LPDWORD);
+}
+#pragma comment(lib, "dxva2.lib")
+
+struct AsusDisplay {
+    bool     pathActive = false;   // ASUS path present in the active display configuration
+    HMONITOR hmon       = nullptr; // desktop monitor behind it (null = not in the desktop)
+    RECT     rc         = {};
+    UINT32   tech       = 0;       // DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY
+};
+
+struct FindGdiCtx { const WCHAR* name; HMONITOR hmon; RECT rc; };
+
+static BOOL CALLBACK FindGdiProc(HMONITOR hmon, HDC, LPRECT, LPARAM lp)
+{
+    FindGdiCtx* ctx = (FindGdiCtx*)lp;
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hmon, (MONITORINFO*)&mi) && _wcsicmp(mi.szDevice, ctx->name) == 0) {
+        ctx->hmon = hmon;
+        ctx->rc   = mi.rcMonitor;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static AsusDisplay FindAsus()
+{
+    AsusDisplay d;
+    UINT32 pc = 0, mc = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pc, &mc) != ERROR_SUCCESS) return d;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pc);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mc);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pc, paths.data(), &mc, modes.data(), nullptr)
+        != ERROR_SUCCESS) return d;
+    for (UINT32 i = 0; i < pc; i++) {
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tn = {};
+        tn.header.type      = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        tn.header.size      = sizeof(tn);
+        tn.header.adapterId = paths[i].targetInfo.adapterId;
+        tn.header.id        = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&tn.header) != ERROR_SUCCESS) continue;
+        CharUpperW(tn.monitorDevicePath);
+        if (!wcsstr(tn.monitorDevicePath, L"AUSAA02")) continue;
+        d.pathActive = true;
+        d.tech       = (UINT32)tn.outputTechnology;
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME sn = {};
+        sn.header.type      = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        sn.header.size      = sizeof(sn);
+        sn.header.adapterId = paths[i].sourceInfo.adapterId;
+        sn.header.id        = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&sn.header) == ERROR_SUCCESS) {
+            FindGdiCtx ctx = { sn.viewGdiDeviceName, nullptr, {} };
+            EnumDisplayMonitors(nullptr, nullptr, FindGdiProc, (LPARAM)&ctx);
+            d.hmon = ctx.hmon;
+            d.rc   = ctx.rc;
+        }
+        break;
+    }
+    return d;
+}
+
+static const char* TechName(UINT32 t)
+{
+    switch (t) {
+    case 5:  return "HDMI";
+    case 10: return "DisplayPort (external)";
+    case 11: return "DisplayPort (embedded)";
+    case 0:  return "VGA";
+    case 4:  return "DVI";
+    case 15: return "USB tunnel";
+    default: return "other";
+    }
+}
+
+// Read (set = false) or write (set = true) VCP 0xD6 on the monitor's physical monitors.
+// Read returns true and *value when any physical monitor answers.
+static bool PowerVcp(HMONITOR hmon, bool set, DWORD* value)
+{
+    if (!hmon) return false;
+    DWORD count = 0;
+    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &count) || count == 0) return false;
+    std::vector<PHYSICAL_MONITOR> mons(count);
+    if (!GetPhysicalMonitorsFromHMONITOR(hmon, count, mons.data())) return false;
+    bool ok = false;
+    for (DWORD i = 0; i < count && !ok; i++) {
+        if (set) {
+            ok = SetVCPFeature(mons[i].hPhysicalMonitor, 0xD6, *value) != FALSE;
+        } else {
+            DWORD cur = 0, max = 0;
+            ok = GetVCPFeatureAndVCPFeatureReply(mons[i].hPhysicalMonitor, 0xD6, nullptr, &cur, &max) != FALSE;
+            if (ok) *value = cur;
+        }
+    }
+    DestroyPhysicalMonitors(count, mons.data());
+    return ok;
+}
+
+static void LogAsusState(const char* label)
+{
+    AsusDisplay d = FindAsus();
+    DWORD pw = 0;
+    bool answers = PowerVcp(d.hmon, false, &pw);
+    char ddc[32];
+    if (answers) snprintf(ddc, sizeof(ddc), "0xD6=%lu", pw);
+    else         snprintf(ddc, sizeof(ddc), "no DDC answer");
+    Log("%-10s path active=%s, in desktop=%s, %s", label,
+        d.pathActive ? "yes" : "NO", d.hmon ? "yes" : "NO", ddc);
+}
+
+static bool AskYes(const char* question)
+{
+    printf("\n>>> %s (s/n): ", question);
+    fflush(stdout);
+    char buf[16] = {};
+    if (!fgets(buf, sizeof(buf), stdin)) return false;
+    bool yes = buf[0] == 's' || buf[0] == 'S' || buf[0] == 'y' || buf[0] == 'Y';
+    LogRaw("    %s -> %s", question, yes ? "si" : "no");
+    return yes;
+}
+
+static void WaitEnter(const char* msg)
+{
+    printf("\n>>> %s", msg);
+    fflush(stdout);
+    char buf[16];
+    fgets(buf, sizeof(buf), stdin);
+}
+
+static int RunPowerTest(DWORD sleepMode)
+{
+    LogRaw("=== ASUS DDC/CI power test (sleep value 0xD6=%lu) ===\n", sleepMode);
+
+    AsusDisplay d = FindAsus();
+    if (!d.pathActive) { Log("ASUS (AUSAA02) not found among active displays."); return 1; }
+    Log("ASUS found: connection %s (%u), desktop rect (%ld,%ld)-(%ld,%ld)",
+        TechName(d.tech), d.tech, d.rc.left, d.rc.top, d.rc.right, d.rc.bottom);
+    LogAsusState("before:");
+
+    printf("\nIf the ASUS does not come back on by itself, press its power button.\n"
+           "Keep this console on the laptop screen.\n");
+    WaitEnter("Press Enter to put the ASUS in standby...");
+
+    // --- 1. Sleep ---
+    DWORD v = sleepMode;
+    Log("Sending 0xD6=%lu: %s", sleepMode, PowerVcp(d.hmon, true, &v) ? "ok" : "FAILED");
+    for (int s = 1; s <= 15; s++) {
+        Sleep(1000);
+        char label[16];
+        snprintf(label, sizeof(label), "+%ds:", s);
+        LogAsusState(label);
+    }
+    bool wentOff = AskYes("Did the ASUS screen turn off (black / standby)?");
+
+    // --- 2. Wake over DDC/CI ---
+    bool wokeDdc = false;
+    for (int attempt = 1; attempt <= 3 && !wokeDdc; attempt++) {
+        AsusDisplay cur = FindAsus();
+        DWORD on = 1;
+        Log("Wake attempt %d: sending 0xD6=1: %s", attempt,
+            cur.hmon ? (PowerVcp(cur.hmon, true, &on) ? "ok" : "FAILED") : "skipped (not in desktop)");
+        for (int s = 1; s <= 5; s++) {
+            Sleep(1000);
+            char label[16];
+            snprintf(label, sizeof(label), "+%ds:", s);
+            LogAsusState(label);
+        }
+        wokeDdc = AskYes("Is the ASUS on again?");
+    }
+
+    // --- 3. Wake by moving the cursor onto it ---
+    bool wokeMouse = false;
+    if (!wokeDdc) {
+        AsusDisplay cur = FindAsus();
+        if (cur.hmon) {
+            POINT saved;
+            GetCursorPos(&saved);
+            Log("Moving the cursor to the ASUS centre and back a few times");
+            for (int k = 0; k < 6; k++) {
+                SetCursorPos((cur.rc.left + cur.rc.right) / 2 + k * 10, (cur.rc.top + cur.rc.bottom) / 2);
+                Sleep(300);
+            }
+            SetCursorPos(saved.x, saved.y);
+            Sleep(3000);
+            LogAsusState("after mouse:");
+            wokeMouse = AskYes("Is the ASUS on now?");
+        } else {
+            Log("ASUS is not in the desktop: the cursor cannot reach it");
+        }
+    }
+
+    if (!wokeDdc && !wokeMouse) {
+        WaitEnter("Turn the ASUS on with its button, then press Enter...");
+        Sleep(2000);
+        LogAsusState("button:");
+    }
+
+    LogRaw("\n=== Summary ===");
+    LogRaw("Connection        : %s", TechName(d.tech));
+    LogRaw("Turned off        : %s", wentOff ? "yes" : "no");
+    LogRaw("Woken over DDC/CI : %s", wokeDdc ? "yes" : "no");
+    LogRaw("Woken by mouse    : %s", wokeDdc ? "(not tried)" : (wokeMouse ? "yes" : "no"));
+    WaitEnter("Press Enter to exit...");
+    return 0;
+}
+
+// =============================================================================
 // Elevation helpers
 // DisplayConfigSetDeviceInfo requires administrator privileges.
 // If not already elevated, re-launch self with "runas" so Windows prompts UAC.
@@ -729,6 +955,13 @@ int main(int argc, char* argv[])
 {
     TimerInit();
     OpenLogFile();
+
+    // DDC/CI power test: no admin rights needed, runs in this console.
+    if (argc >= 2 && strcmp(argv[1], "--power-test") == 0) {
+        DWORD mode = (argc >= 3) ? (DWORD)atoi(argv[2]) : 4;
+        if (mode < 2 || mode > 5) { printf("--power-test value must be 2-5 (default 4)\n"); return 1; }
+        return RunPowerTest(mode);
+    }
 
     // DisplayConfigSetDeviceInfo needs admin rights.
     // If we are not elevated, ask Windows to re-launch us with UAC.
